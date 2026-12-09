@@ -10,6 +10,8 @@ import requests
 from functools import wraps
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
 from authlib.integrations.flask_client import OAuth
+from authlib.oauth2.rfc7523 import PrivateKeyJWT
+from authlib.oauth2.rfc7523.assertion import private_key_jwt_sign
 from dotenv import load_dotenv
 from werkzeug.middleware.proxy_fix import ProxyFix
 from bedrock_agentcore import BedrockAgentCoreApp
@@ -29,11 +31,50 @@ if (os.getenv("RENDER") or "").lower() == "true":
 # Render / other reverse proxies: trust X-Forwarded-* so url_for(..., _external=True) is https + public host
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-# Okta Configuration (OAuth + optional client credentials)
+# Okta Configuration (OIDC login using private_key_jwt client authentication).
+# The web app and the agent share one Okta client (the wlp... ID) that authenticates
+# with a private key, so there is no OKTA_CLIENT_SECRET.
 OKTA_CLIENT_ID = os.getenv("OKTA_CLIENT_ID")
-OKTA_CLIENT_SECRET = os.getenv("OKTA_CLIENT_SECRET")
-OKTA_ISSUER = os.getenv("OKTA_ISSUER_RESOURCE")
+OKTA_ISSUER = (os.getenv("OKTA_ISSUER_RESOURCE") or "").rstrip("/")
 OKTA_SCOPE = os.getenv("OKTA_SCOPE", "openid profile email")
+
+
+def _load_private_jwk():
+    """Read the client's private key (JWK JSON) from OKTA_PRIVATE_JWK."""
+    raw = (os.getenv("OKTA_PRIVATE_JWK") or "").strip()
+    if not raw:
+        raise RuntimeError(
+            "OKTA_PRIVATE_JWK is not set. Paste the client's private key (JWK JSON, one line)."
+        )
+    try:
+        jwk = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"OKTA_PRIVATE_JWK is not valid JSON: {e}")
+    if not isinstance(jwk, dict) or not jwk.get("d"):
+        raise RuntimeError(
+            "OKTA_PRIVATE_JWK must be the PRIVATE key (a JWK that includes the 'd' field), not the public key."
+        )
+    return jwk
+
+
+OKTA_PRIVATE_JWK = _load_private_jwk()
+
+
+class OktaPrivateKeyJWT(PrivateKeyJWT):
+    """private_key_jwt client auth with a short-lived assertion (5 min) and a fresh jti per call.
+
+    Authlib's default assertion lives 1 hour, which is right at Okta's 60 minute limit.
+    """
+
+    def sign(self, auth, token_endpoint):
+        return private_key_jwt_sign(
+            auth.client_secret,  # authlib passes the registered "client_secret" (our private JWK) as the signing key
+            client_id=auth.client_id,
+            token_endpoint=token_endpoint,
+            claims={"exp": int(time.time()) + 300},
+            header=dict(self.headers or {}),
+            alg=self.alg,
+        )
 
 
 def get_okta_callback_url():
@@ -52,9 +93,13 @@ oauth = OAuth(app)
 okta = oauth.register(
     'okta',
     client_id=OKTA_CLIENT_ID,
-    client_secret=OKTA_CLIENT_SECRET,
+    client_secret=OKTA_PRIVATE_JWK,  # used as the signing key by OktaPrivateKeyJWT, never sent to Okta
+    client_auth_methods=[
+        OktaPrivateKeyJWT(headers={"kid": OKTA_PRIVATE_JWK.get("kid")}, alg=OKTA_PRIVATE_JWK.get("alg") or "RS256")
+    ],
     client_kwargs={
         'scope': OKTA_SCOPE,
+        'token_endpoint_auth_method': 'private_key_jwt',
     },
     server_metadata_url=f'{OKTA_ISSUER}/.well-known/openid-configuration'
 )
@@ -69,45 +114,6 @@ def requires_auth(f):
             return redirect('/login')
         return f(*args, **kwargs)
     return decorated
-
-def get_bearer_token():
-    """
-    Get bearer token via Okta client credentials for machine-to-machine authentication.
-    Falls back to BEARER_TOKEN env var if configured.
-    """
-    try:
-        issuer = OKTA_ISSUER
-        client_id = OKTA_CLIENT_ID
-        client_secret = OKTA_CLIENT_SECRET
-        scope = OKTA_SCOPE
-        if scope:
-            scope = " ".join([s for s in scope.split() if s and s.lower() != "offline_access"])
-
-        if not all([issuer, client_id, client_secret, scope]):
-            raise ValueError("Missing required Okta environment variables for client credentials flow")
-
-        token_url = f"{issuer}/v1/token"
-        headers = {"Accept": "application/json"}
-        data = {
-            "grant_type": "client_credentials",
-            "scope": scope
-        }
-        response = requests.post(token_url, data=data, headers=headers, auth=(client_id, client_secret), timeout=15)
-        response.raise_for_status()
-        token_response = response.json()
-        access_token = token_response.get("access_token")
-        print('access_tokenaccess_token',access_token)
-        if not access_token:
-            raise ValueError("No access token received from Okta")
-        return access_token
-
-    except Exception as e:
-        print(f"Error getting Okta bearer token: {e}")
-        # Fallback to environment variable if available
-        fallback_token = os.getenv("BEARER_TOKEN")
-        if fallback_token:
-            return fallback_token
-        raise
 
 @app.route("/")
 def index():
@@ -160,7 +166,7 @@ def callback():
                 print('Expiration (exp):', decoded_access.get('exp', 'NOT FOUND'))
             except Exception as e:
                 print(f'Could not decode access token: {e}')
-        
+
         if token.get('id_token'):
             try:
                 import jwt
